@@ -42,6 +42,7 @@ void CReadSettingDialog1::DoDataExchange(CDataExchange* pDX)
 	DDX_Check(pDX, IDC_CREATE_CHD, m_CreateChd);
 	DDX_Check(pDX, IDC_DELETE_CHD_SOURCE, m_DeleteChdSource);
 	DDX_Check(pDX, IDC_ZERO_FILL_FINAL, m_ZeroFillFinalSector);
+	DDX_Check(pDX, IDC_RECOVER_MODE1_TAIL, m_RecoverMode1Tail);
 	DDX_Check(pDX, IDC_AUTODETECT_COMMAND, m_AutoDetectReadMethod);
 	DDX_Control(pDX, IDC_DATASPEED2, m_DataSpeed);
 	DDX_Control(pDX, IDC_AUDIOSPEED, m_AudioSpeed);
@@ -77,6 +78,7 @@ void CReadSettingDialog1::Load(void)
 	m_CreateChd = theSetting.m_CreateChd;
 	m_DeleteChdSource = theSetting.m_DeleteChdSource;
 	m_ZeroFillFinalSector = theSetting.m_ZeroFillFinalSector;
+	m_RecoverMode1Tail = theSetting.m_RecoverMode1Tail;
 
 	if(theSetting.m_Speed_Audio <= 1){
 		m_AudioSpeed.SetCurSel(4);
@@ -132,6 +134,8 @@ void CReadSettingDialog1::Save(void)
 	theSetting.m_ExtSetting_Read = m_ExtMenu;
 	if(!m_SettingAtCopy)
 		theSetting.m_ZeroFillFinalSector = m_ZeroFillFinalSector!=FALSE;
+	if(GetDlgItem(IDC_RECOVER_MODE1_TAIL)->IsWindowEnabled())
+		theSetting.m_RecoverMode1Tail = m_RecoverMode1Tail!=FALSE;
 	if(GetDlgItem(IDC_REDUMP_RETRY)->IsWindowEnabled())
 		theSetting.m_RedumpRetry = m_RedumpRetry!=FALSE;
 	if(!m_SettingAtCopy && !theSetting.AvailableChdman().IsEmpty()){
@@ -198,6 +202,9 @@ void CReadSettingDialog1::OnBnClickedExtmenu()
 	auto* zeroFill=GetDlgItem(IDC_ZERO_FILL_FINAL);
 	zeroFill->ShowWindow(m_ExtMenu && !m_SettingAtCopy ? SW_SHOW : SW_HIDE);
 	zeroFill->EnableWindow(!m_SettingAtCopy && !m_TestRead && theSetting.m_UseSPTI);
+	auto* recoverTail=GetDlgItem(IDC_RECOVER_MODE1_TAIL);
+	recoverTail->ShowWindow(m_ExtMenu && !m_SettingAtCopy ? SW_SHOW : SW_HIDE);
+	recoverTail->EnableWindow(zeroFill->IsWindowEnabled());
 	if(m_ExtMenu){
 		GetDlgItem(IDC_SWAPCHANNEL       )->ShowWindow(SW_SHOW);
 		GetDlgItem(IDC_AUTODETECT_COMMAND)->ShowWindow(SW_SHOW);
@@ -257,4 +264,5 @@ void CReadSettingDialog1::SetLanguage(void)
 	SetDlgItemText(IDC_CREATE_CHD,lang.Kai(KaiText::CreateChd));
 	SetDlgItemText(IDC_DELETE_CHD_SOURCE,lang.Kai(KaiText::DeleteChdSource));
 	SetDlgItemText(IDC_ZERO_FILL_FINAL,lang.Kai(KaiText::ZeroFillFinal));
+	SetDlgItemText(IDC_RECOVER_MODE1_TAIL,lang.Kai(KaiText::RecoverMode1Tail));
 }

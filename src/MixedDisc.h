@@ -12,6 +12,7 @@ namespace mixed {
 using Sector = std::array<unsigned char, 2352>;
 constexpr int maxVerifiedGap = 1500;
 constexpr int audioPregapFrames = 150;
+constexpr int maxRecoveredMode1Tail = 16;
 struct Track {
     int start;          // Drive LBA of INDEX 01
     int mode;           // 0 audio, -1 data (mode unknown), 1 or 2 data
@@ -176,6 +177,13 @@ inline int relativeTime(const QFrame& q) {
     if (values[1]>=60 || values[2]>=75) return -1;
     return (values[0]*60+values[1])*75+values[2];
 }
+inline int positionLba(const QFrame& q) {
+    if ((q[0]&15)!=1 || !validQcrc(q.data())) return -1;
+    QFrame clock=q;
+    std::copy_n(q.begin()+7,3,clock.begin()+3);
+    const int absolute=relativeTime(clock);
+    return absolute>=150 ? absolute-150 : -1;
+}
 enum class QMatch { Unknown, Different, Position, Catalogue };
 template<class Read>
 QMatch matchQ(int target,int track,int index,bool data,int& offset,Read&& read) {
@@ -211,6 +219,28 @@ inline bool addressedStreamQ(const QFrame& q,int lba) {
     return validPosition(q.data(),lba) ||
         ((q[0]&15)==2 && q[9]==bcd((lba+150)%75) && validQcrc(q.data()));
 }
+template<class Frames>
+bool mergeAddressedWindow(std::vector<QFrame>& evidence,int start,const Frames& frames,int count) {
+    for (int i=0;i<count;++i) {
+        const auto& q=frames[i];
+        int lba=positionLba(q);
+        // Catalogue records only carry the frame digit. Use consecutive
+        // absolute positions from the same reply to locate them.
+        if (lba<0 && (q[0]&15)==2 && i>0 && i+1<count) {
+            const int before=positionLba(frames[i-1]);
+            if (before>=0 && positionLba(frames[i+1])==before+2 && addressedStreamQ(q,before+1))
+                lba=before+1;
+        }
+        if (lba<start || lba-start>=int(evidence.size())) continue;
+        auto& slot=evidence[lba-start];
+        if (slot[0] && slot!=q) {
+            if ((slot[0]&0xf0)!=(q[0]&0xf0) || (slot[0]&15)==(q[0]&15)) return false;
+            if ((slot[0]&15)==1) continue; // Prefer a measured position to a catalogue record.
+        }
+        slot=q;
+    }
+    return true;
+}
 // Only repair evidence about an interior gap position. Keep the recorded
 // CRC, and require the two measured position neighbours to predict all ten
 // payload bytes to within exactly one bit of the raw subchannel.
@@ -233,6 +263,27 @@ inline bool gapQFromNeighbours(const QFrame& raw,const QFrame& left,const QFrame
     if (differences!=1 || !validQcrc(q.data())) return false;
     repaired=q;
     return true;
+}
+inline bool gapCatalogueFromNeighbours(const QFrame& raw,const QFrame& left,const QFrame& right,
+                                       int at,int track,QFrame& repaired) {
+    const bool data=(left[0]&0x40)!=0;
+    const int remaining=relativeTime(right);
+    if ((raw[0]&15)!=2 || validQcrc(raw.data()) || left[0]!=right[0] ||
+        !position(left.data(),at-1,track,0,data) || !position(right.data(),at+1,track,0,data) ||
+        remaining<0 || relativeTime(left)!=remaining+2) return false;
+
+    // Use the on-disc CRC to check a single-bit repair of the catalogue payload.
+    // The adjacent verified positions supply the address and control flags.
+    for (int i=0;i<10;++i) {
+        for (unsigned bit=1;bit<256;bit<<=1) {
+            QFrame candidate=raw;
+            candidate[i]^=static_cast<unsigned char>(bit);
+            if (candidate[0]!=((left[0]&0xf0)|2) || !addressedStreamQ(candidate,at)) continue;
+            repaired=candidate;
+            return true;
+        }
+    }
+    return false;
 }
 inline bool streamConfirmsGap(const std::vector<QFrame>& frames,int failed,int track,int* firstData=nullptr) {
     if (frames.size()<3 || frames.size()>maxVerifiedGap+2) return false;
@@ -265,6 +316,24 @@ inline bool streamConfirmsGap(const std::vector<QFrame>& frames,int failed,int t
     }
     if (boundary<0) return false;
     if (firstData) *firstData=boundary;
+    return true;
+}
+inline bool confirmsAudioPregapRemainder(const std::vector<QFrame>& frames,int end,int track) {
+    const int start=end-audioPregapFrames+1;
+    if (int(frames.size())!=audioPregapFrames ||
+        !position(frames.back().data(),end,track,1,false) || relativeTime(frames.back())!=0)
+        return false;
+    for (int i=0;i+1<int(frames.size());++i) {
+        const int lba=start+i;
+        const auto& q=frames[i];
+        if ((q[0]&15)==2) {
+            if (i==0 || i+2>=int(frames.size()) || (q[0]&0x40) || !addressedStreamQ(q,lba) ||
+                !position(frames[i-1].data(),lba-1,track,0,false) ||
+                !position(frames[i+1].data(),lba+1,track,0,false)) return false;
+        } else if (!position(q.data(),lba,track,0,false) || relativeTime(q)!=end-1-lba) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -344,8 +413,68 @@ inline std::string cue(const std::string& image,const std::vector<Track>& tracks
     return out.str();
 }
 
+struct Mode1Tail {
+    std::vector<Sector> sectors;
+    std::vector<int> reconstructed;
+};
+enum class Mode1TailRead { Read, Uncorrectable, Unknown };
+
+template<class ReadImage,class ReadDisc,class Rebuild,class Stopped>
+Mode1Tail recoverMode1Tail(const std::vector<Track>& tracks,int written,int failed,int end,
+                           ReadImage&& readImage,ReadDisc&& readDisc,Rebuild&& rebuild,Stopped&& stopped) {
+    constexpr int minVerifiedPrefix=64;
+    if (tracks.size()<2 || tracks.back().mode!=1 || end<=failed || end-failed>maxRecoveredMode1Tail)
+        return {};
+    const int lastStart=tracks.back().start;
+    const int prefix=failed-lastStart;
+    if (prefix<minVerifiedPrefix || written<prefix) return {};
+    const auto first=std::find_if(tracks.begin(),tracks.end()-1,[](const Track& track){return track.mode!=0;});
+    if (first==tracks.end()-1 || first->mode!=1) return {};
+    const int firstEnd=(first+1)->start-(first+1)->omitted-(first+1)->storedGap;
+    if (end-lastStart>firstEnd-first->start) return {};
+    int firstFrame=first->start;
+    for (auto it=tracks.begin();it<=first;++it) firstFrame-=it->omitted;
+    const int lastFrame=written-prefix;
+    if (firstFrame<0 || firstFrame+end-lastStart>lastFrame) return {};
+
+    Sector source{}, last{};
+    const auto mode1At=[](const Sector& sector,int lba){return dataHeader(sector,lba) && sector[15]==1;};
+    const auto samePayload=[](const Sector& a,const Sector& b){
+        return std::equal(a.begin()+16,a.begin()+2064,b.begin()+16);
+    };
+    bool nonzero=false;
+    for (int offset=0;offset<prefix;++offset) {
+        if (stopped() || !readImage(firstFrame+offset,source) || !readImage(lastFrame+offset,last) ||
+            !mode1At(source,first->start+offset) || !mode1At(last,lastStart+offset) || !samePayload(source,last))
+            return {};
+        if (!nonzero) nonzero=std::any_of(last.begin()+16,last.begin()+2064,[](auto byte){return byte!=0;});
+    }
+    if (!nonzero) return {};
+
+    Mode1Tail tail;
+    for (int at=failed;at<end;++at) {
+        const int offset=at-lastStart;
+        const int from=first->start+offset;
+        if (stopped() || !readImage(firstFrame+offset,source) || !mode1At(source,from)) return {};
+        const auto result=readDisc(at,last);
+        if (result==Mode1TailRead::Unknown || stopped()) return {};
+        if (result==Mode1TailRead::Read) {
+            if (!mode1At(last,at) || !samePayload(source,last)) return {};
+        } else {
+            last=source;
+            rebuild(last,from);
+            if (last!=source) return {};
+            rebuild(last,at);
+            tail.reconstructed.push_back(at);
+        }
+        tail.sectors.push_back(last);
+    }
+    return tail;
+}
+
 template<class IO>
-bool acquire(std::vector<Track>& tracks, int leadout, bool hasReference, IO& io, bool recoverAudioTail=true) {
+bool acquire(std::vector<Track>& tracks, int leadout, bool hasReference, IO& io,
+             bool recoverAudioTail=true,bool recoverMode1Tail=false) {
     int written = 0;
     bool pceDisc=false, filledAudioPregap=false;
     Sector sector;
@@ -373,20 +502,43 @@ bool acquire(std::vector<Track>& tracks, int leadout, bool hasReference, IO& io,
             ? end-maxVerifiedGap : end;
         for (int lba=t.start; lba<end; ++lba) {
             if (io.stopped()) return false;
-            if (!io.read(lba, t.mode, batchEnd, sector) &&
-                !(!next && t.mode==1 && lba>t.start && lba==leadout-1 &&
-                  io.zeroFillFinalSector(i+1,lba,sector))) {
+            const bool audioBoundary=pceDisc && dataToAudio && !hasReference &&
+                !next->omitted && end-lba==audioPregapFrames && precedingMode1;
+            const bool preconfirmedAudio=audioBoundary && io.findAudioPregapRemainder(lba,end,i+2);
+            bool read=io.read(lba,t.mode,batchEnd,sector);
+            if (!read && !next && t.mode==1 && lba>t.start) {
+                if (recoverMode1Tail && pceDisc && !hasReference && end-lba<=maxRecoveredMode1Tail) {
+                    const auto tail=io.recoverFinalMode1(tracks,written,lba,end);
+                    if (io.stopped()) return false;
+                    if (!tail.sectors.empty()) {
+                        int at=lba;
+                        for (const auto& frame : tail.sectors) {
+                            if (io.stopped()) return false;
+                            if (!io.write(frame)) return io.fail(i+1,at,"recovered sector write failed");
+                            ++written;
+                            io.progress(at++,leadout);
+                        }
+                        if (!tail.reconstructed.empty()) io.recoveredFinalMode1(i+1,tail.reconstructed);
+                        break;
+                    }
+                }
+                if (lba==leadout-1) read=io.zeroFillFinalSector(i+1,lba,sector);
+            }
+            if (!read) {
                 int gap = 0;
                 auto query = [&](int at,int tr,int idx,bool data){ return io.q(at,tr,idx,data); };
-                const bool tryAudioPregap=pceDisc && dataToAudio && !hasReference && !filledAudioPregap &&
-                    !next->omitted && end-lba==audioPregapFrames && precedingMode1 && io.audioPregapReadError();
-                bool confirmedAudioTail=false;
+                const bool tryAudioPregap=audioBoundary && io.audioPregapReadError() &&
+                    (!filledAudioPregap || preconfirmedAudio);
+                bool confirmedAudioTail=tryAudioPregap && preconfirmedAudio;
                 if (next && !hasReference && !streamed) {
                     if (audioToData && lba>t.start && end-lba<=maxVerifiedGap &&
                         io.streamGap(t.start,lba,end,i+1)) gap=end-lba;
-                    else gap = verifiedGap(query, lba, i+1, t, *next, tryAudioPregap ? &confirmedAudioTail : nullptr);
+                    else if (!confirmedAudioTail)
+                        gap = verifiedGap(query, lba, i+1, t, *next, tryAudioPregap ? &confirmedAudioTail : nullptr);
                 }
-                if (!gap && confirmedAudioTail && io.audioPregapQError() && !io.stopped()) {
+                if (!gap && confirmedAudioTail && (preconfirmedAudio || io.audioPregapQError()) && !io.stopped()) {
+                    if (preconfirmedAudio && !io.prepareAudioPregap(end))
+                        return io.fail(i+2,end,"audio INDEX 01 could not be read");
                     // Verify the whole readable part before writing a single replacement.
                     std::vector<Sector> pregap(audioPregapFrames);
                     for (int at=lba+1; at<end; ++at) {

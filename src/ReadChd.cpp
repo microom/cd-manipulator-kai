@@ -148,9 +148,8 @@ void CReadThread::CreateChd()
 {
     auto& dlg=*static_cast<CReadProgressDialog*>(m_ParentWnd);
     const auto& lang=theSetting.m_Lang;
-    dlg.m_Message=lang.Kai(KaiText::ChdCreating);
-    dlg.PostMessage(WM_COMMAND,ID_UPDATE_DIALOG);
-    m_LogWnd->AddMessage(LOG_INFO,dlg.m_Message);
+    dlg.SetReadStatus(KaiText::ChdCreating);
+    m_LogWnd->AddMessage(LOG_INFO,lang.Kai(KaiText::ChdCreating));
 
     const CStringW cue(m_ChdCue);
     wchar_t path[MAX_PATH];

@@ -4,6 +4,7 @@
 #include "SptiDriver.h"
 #include "Setting.h"
 #include "MixedDisc.h"
+#include "CheckSector.h"
 #include <fstream>
 #include <algorithm>
 
@@ -26,13 +27,24 @@ const char* GetMixedLayout(TableOfContents& toc,std::vector<mixed::Track>& track
 class NewFile {
 public:
     HANDLE h = INVALID_HANDLE_VALUE;
-    bool open(const CString& name) {
-        h = CreateFile(name,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
+    bool open(const CString& name,bool readable=false) {
+        const DWORD access=GENERIC_WRITE | (readable ? GENERIC_READ : 0);
+        h = CreateFile(name,access,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
         return h != INVALID_HANDLE_VALUE;
     }
     bool write(const void* bytes,DWORD length) {
         DWORD done = 0;
         return WriteFile(h,bytes,length,&done,NULL) && done == length;
+    }
+    bool seekFrame(int frame) {
+        LARGE_INTEGER pos;
+        pos.QuadPart=LONGLONG(frame)*sizeof(mixed::Sector);
+        return SetFilePointerEx(h,pos,NULL,FILE_BEGIN)!=FALSE;
+    }
+    bool readSector(int frame,mixed::Sector& sector) {
+        DWORD done=0;
+        return seekFrame(frame) && ReadFile(h,sector.data(),DWORD(sector.size()),&done,NULL) &&
+               done==sector.size();
     }
     bool finish() {
         BOOL flushed = FlushFileBuffers(h);
@@ -53,13 +65,19 @@ class MixedIO {
     NewFile& image;
     const int trackCount;
     const int leadout;
+    const bool enableMode1TailRecovery;
+    KaiText visibleStatus=KaiText::Count;
+    int visibleStatusLba=-1;
     int percent = -1;
     int preferred = 0;
     int preferredQ = 0;
     int qOffset[4] = {};
     CString qDetail;
     bool mediumChanged = false;
+    bool outputPositionLost = false;
     bool mode1ReadError = false;
+    bool mode1TailReadError = false;
+    DWORD readError=0;
     bool audioBoundaryReadError = false;
     bool audioBoundaryQError = false;
     enum { Audio, Raw, Mode1, Mode2 };
@@ -74,15 +92,26 @@ class MixedIO {
     int repositionAt=-1;
     int repositionInside=0;
     int repositionMethod=-1;
+    int verifiedGapDataStart=-1;
+    int verifiedGapDataInside=-1;
+    int audioPregapFills=0;
+
+    void showStatus(KaiText status,int lba=-1) {
+        if (status==visibleStatus && lba==visibleStatusLba) return;
+        visibleStatus=status;
+        visibleStatusLba=lba;
+        dlg.SetReadStatus(status,lba);
+    }
 
     bool issue(SRB_ExecSCSICmd& cmd,DWORD timeout) {
-        if (drive.ExactRead(cmd,timeout)) return true;
+        if (drive.ExactRead(cmd,timeout,enableMode1TailRecovery ? &readError : nullptr)) return true;
         if ((cmd.SenseArea[2]&15) == 6 && cmd.SenseArea[12] == 0x28)
             mediumChanged = true;
         return false;
     }
 
-    bool command(int lba,int type,int fields,int sub,BYTE* dst,DWORD size,SRB_ExecSCSICmd& cmd,int frames=1) {
+    bool command(int lba,int type,int fields,int sub,BYTE* dst,DWORD size,SRB_ExecSCSICmd& cmd,
+                 int frames=1,DWORD timeoutOverride=0) {
         memset(&cmd,0,sizeof(cmd));
         cmd.SRB_BufLen = size;
         cmd.SRB_BufPointer = dst;
@@ -95,8 +124,17 @@ class MixedIO {
         cmd.CDBByte[8] = BYTE(frames);
         cmd.CDBByte[9] = BYTE(fields);
         cmd.CDBByte[10] = BYTE(sub);
-        const DWORD timeout=frames>1 && !sub ? 15 : 0xffff;
+        const DWORD timeout=timeoutOverride ? timeoutOverride : (frames>1 && !sub ? 15 : 0xffff);
         return issue(cmd,timeout);
+    }
+    bool readMode1Recovery(int lba,mixed::Sector& sector,SRB_ExecSCSICmd& cmd) {
+        return command(lba,types[Mode1],fields[Mode1],0,sector.data(),DWORD(sector.size()),cmd,1,6);
+    }
+    bool tailReadFailure(const SRB_ExecSCSICmd& cmd) const {
+        const int key=cmd.SenseArea[2]&15;
+        const int asc=cmd.SenseArea[12], ascq=cmd.SenseArea[13];
+        return (key==3 && asc==0x11) || (key==4 && asc==0x44 && ascq==7) ||
+               (key==0 && (readError==ERROR_SEM_TIMEOUT || readError==ERROR_TIMEOUT));
     }
     void seekData(int lba) {
         if (stopped()) return;
@@ -136,10 +174,13 @@ class MixedIO {
         return true;
     }
 public:
-    MixedIO(CSptiDriver& d,CReadThread& w,CReadProgressDialog& p,NewFile& file,int tracks,int discEnd)
-        : drive(d),worker(w),dlg(p),image(file),trackCount(tracks),leadout(discEnd) {}
-    bool stopped() { return worker.m_StopFlag || mediumChanged; }
+    MixedIO(CSptiDriver& d,CReadThread& w,CReadProgressDialog& p,NewFile& file,int tracks,int discEnd,
+            bool recoverMode1Tail)
+        : drive(d),worker(w),dlg(p),image(file),trackCount(tracks),leadout(discEnd),
+          enableMode1TailRecovery(recoverMode1Tail) {}
+    bool stopped() { return worker.m_StopFlag || mediumChanged || outputPositionLost; }
     bool readAudioTail(int lba,int trackStart,int end,mixed::Sector& out) {
+        showStatus(KaiText::ReadPregapAudio);
         if (fromBatch(lba,out)) return true;
         buffered=0;
         const int overlap=(std::min)(lba-trackStart,tailOverlap);
@@ -214,6 +255,7 @@ public:
         return gap;
     }
     mixed::AudioGap findAudioGap(int first,int end,int nextEnd,int track) {
+        showStatus(KaiText::ReadCheckPregap,end);
         // A different starting LBA can avoid a dropped position report.
         // Every proposed start still has to pass the complete gap check.
         for (int window : {300,450,750,mixed::maxVerifiedGap}) {
@@ -249,9 +291,97 @@ public:
             }
             if (start==first) break;
         }
-        return {};
+        return findAddressedAudioGap(first,end,nextEnd,track);
+    }
+    mixed::AudioGap findAddressedAudioGap(int first,int end,int nextEnd,int track) {
+        const int evidenceStart=(std::max)(first,end-300);
+        const int last=(std::min)(nextEnd-1,end+3);
+        const std::array<std::pair<int,int>,4> probes{{{290,2},{243,1},{267,2},{257,1}}};
+        mixed::AudioGap gap;
+        auto confirmed = [&](const std::vector<mixed::QFrame>& evidence,int repaired) {
+            for (int i=1;i+1<int(evidence.size());++i) {
+                const int lba=evidenceStart+i;
+                if (!mixed::position(evidence[i-1].data(),lba-1,track,1,false) ||
+                    !mixed::position(evidence[i].data(),lba,track+1,0,(evidence[i][0]&0x40)!=0))
+                    continue;
+                const std::vector<mixed::QFrame> gapFrames(evidence.begin()+i-1,evidence.end());
+                if (!mixed::streamConfirmsGap(gapFrames,lba,track,&gap.firstData)) return false;
+                gap.frames=end-lba;
+                verifiedGapDataStart=end;
+                verifiedGapDataInside=(std::min)(end+75,nextEnd-1);
+                CString line;
+                line.Format("Track %02d: absolute SubQ verified INDEX 00 LBA [%d,%d), data starts in the gap at LBA %d (%d Q repairs).",
+                            track+1,lba,end,gap.firstData,repaired);
+                worker.m_LogWnd->AddMessage(LOG_INFO,line);
+                return true;
+            }
+            return false;
+        };
+        scanGapEvidence(evidenceStart,end,last,track+1,probes,confirmed);
+        return gap;
+    }
+    bool findAudioPregapRemainder(int first,int end,int track) {
+        showStatus(KaiText::ReadCheckPregap,first);
+        const std::array<std::pair<int,int>,4> probes{{{149,2},{149,1},{140,1},{148,2}}};
+        auto confirmed = [&](const std::vector<mixed::QFrame>& evidence,int repaired) {
+            if (!mixed::confirmsAudioPregapRemainder(evidence,end,track)) return false;
+            CString line;
+            line.Format("Track %02d: preconfirmed audio INDEX 00 LBA [%d,%d) after its first sector (%d Q repairs).",
+                        track,first+1,end,repaired);
+            worker.m_LogWnd->AddMessage(LOG_INFO,line);
+            return true;
+        };
+        return scanGapEvidence(first+1,end,(std::min)(end+3,leadout-1),track,probes,confirmed);
+    }
+    bool prepareAudioPregap(int audioStart) {
+        showStatus(KaiText::ReadPregapAudio);
+        SRB_ExecSCSICmd cmd;
+        mixed::Sector head;
+        return !stopped() && command(audioStart,1,0x10,0,head.data(),DWORD(head.size()),cmd,1,6);
+    }
+    template<class Probes,class Confirm>
+    bool scanGapEvidence(int evidenceStart,int end,int last,int track,const Probes& probes,Confirm&& confirmed) {
+        std::vector<mixed::QFrame> evidence(end-evidenceStart+1);
+        std::vector<mixed::QFrame> priorRaw(evidence.size());
+        int repaired=0;
+        // Overlapping windows distinguish a repeated Q report from an actual
+        // position and let us check a damaged raw frame in a second reply.
+        for (const auto& probe : probes) {
+            if (stopped()) return false;
+            const int start=(std::max)(evidenceStart,end-probe.first);
+            const int sub=probe.second;
+            const int count=last-start+1;
+            const int stride=sub==2 ? 16 : 96;
+            std::vector<BYTE> bytes(count*stride);
+            SRB_ExecSCSICmd cmd;
+            if (!command(start,0,0,sub,bytes.data(),DWORD(bytes.size()),cmd,count,5)) continue;
+            std::vector<mixed::QFrame> frames(count);
+            for (int i=0;i<count;++i) {
+                const BYTE* raw=bytes.data()+i*stride;
+                if (sub==1) frames[i]=mixed::unpackQ(raw);
+                else memcpy(frames[i].data(),raw,frames[i].size());
+            }
+            if (!mixed::mergeAddressedWindow(evidence,evidenceStart,frames,count)) return false;
+            if (sub==1) {
+                for (int i=1;i+1<count && start+i<end;++i) {
+                    const int lba=start+i;
+                    const int slot=lba-evidenceStart;
+                    if (evidence[slot][0] || mixed::positionLba(frames[i-1])!=lba-1 ||
+                        mixed::positionLba(frames[i+1])!=lba+1) continue;
+                    const auto& raw=frames[i];
+                    if (raw==priorRaw[slot] &&
+                        (mixed::gapQFromNeighbours(raw,evidence[slot-1],evidence[slot+1],lba,track,evidence[slot]) ||
+                         mixed::gapCatalogueFromNeighbours(raw,evidence[slot-1],evidence[slot+1],lba,track,evidence[slot])))
+                        ++repaired;
+                    else priorRaw[slot]=raw;
+                }
+            }
+            if (confirmed(evidence,repaired)) return true;
+        }
+        return false;
     }
     bool streamGap(int trackStart,int failed,int end,int track,int* firstData=nullptr) {
+        showStatus(KaiText::ReadCheckPregap,failed);
         std::vector<mixed::QFrame> evidence(end-failed+2);
         std::vector<mixed::QFrame> rawSeen(evidence.size());
         int repaired=0;
@@ -302,6 +432,7 @@ public:
         return false;
     }
     void begin(int track,int first,int end) {
+        showStatus(KaiText::Count);
         preferred = -1;
         buffered=0;
         batchFailed=false;
@@ -317,8 +448,12 @@ public:
         }
     }
     bool read(int lba,int mode,int end,mixed::Sector& out) {
+        showStatus(KaiText::Count);
         mode1ReadError=false;
+        mode1TailReadError=false;
         audioBoundaryReadError=false;
+        bool retryGapStart=mode!=0 && lba==verifiedGapDataStart && verifiedGapDataInside>lba;
+        if (retryGapStart) verifiedGapDataStart=-1;
         if (fromBatch(lba,out)) return true;
         buffered=0;
         // Read the optional final MODE1 sector separately so its failure
@@ -340,11 +475,12 @@ public:
                     if (mode!=0 && (!mixed::dataHeader(sector,lba+buffered) || sector[15]!=mode)) break;
                 }
                 batchedFrames+=buffered;
-            }
+            } else if (!stopped()) showStatus(KaiText::ReadRetrySector,lba);
             batchFailed=buffered!=count;
             if (fromBatch(lba,out)) return true;
         }
         if (readingLast) {
+            showStatus(KaiText::ReadFinalSector,lba);
             CString msg;
             msg.Format("Reading final MODE1 sector at LBA %d separately.",lba);
             worker.m_LogWnd->AddMessage(LOG_INFO,msg);
@@ -357,6 +493,7 @@ public:
         for (int choice : choices) {
             if (stopped()) return false;
             if (choice<0 || (tried & (1u<<choice))) continue;
+            if (tried) showStatus(KaiText::ReadRetrySector,lba);
             tried |= 1u<<choice;
             SRB_ExecSCSICmd cmd;
             if (command(lba,types[choice],fields[choice],0,out.data(),2352,cmd)) {
@@ -364,6 +501,8 @@ public:
                 return true;
             }
             const unsigned method=1u<<choice;
+            if (enableMode1TailRecovery && mode==1 && (method & mode1Methods) && tailReadFailure(cmd))
+                mode1TailReadError=true;
             if (mode==1 && (cmd.SenseArea[2]&15)==3 && cmd.SenseArea[12]==0x11) {
                 if (method & mode1Methods) mode1ReadError=true;
                 if (cmd.SenseArea[13]==0x05) uncorrectable|=method;
@@ -372,6 +511,20 @@ public:
             msg.Format("READ CD LBA %d type %d fields %02X: failed or short; sense %02X/%02X/%02X",
                 lba,types[choice],fields[choice],cmd.SenseArea[2]&15,cmd.SenseArea[12],cmd.SenseArea[13]);
             worker.m_LogWnd->AddMessage(LOG_WARNING,msg);
+            if (retryGapStart && !stopped()) {
+                showStatus(KaiText::ReadRetrySector,lba);
+                retryGapStart=false;
+                mixed::Sector warmup;
+                readMode1Recovery(verifiedGapDataInside,warmup,cmd);
+                // The normal loop can still try all of the remaining methods.
+                if (!stopped() && readMode1Recovery(lba,out,cmd) &&
+                    mixed::dataHeader(out,lba) && out[15]==1 && (mode<0 || mode==1)) {
+                    preferred=Mode1;
+                    msg.Format("LBA %d: MODE1 INDEX 01 read after seeking to LBA %d.",lba,verifiedGapDataInside);
+                    worker.m_LogWnd->AddMessage(LOG_INFO,msg);
+                    return true;
+                }
+            }
             if (readingLast && (uncorrectable & mode1Methods)==mode1Methods) break;
         }
         const unsigned boundaryMethods=mode1Methods|(1u<<Audio);
@@ -386,7 +539,17 @@ public:
         line.Format("Track %02d INDEX 00 LBA %d: zero-filled 1 sector; preserved the remaining %d audio sectors.",
                     track,lba,mixed::audioPregapFrames-1);
         worker.m_LogWnd->AddMessage(LOG_WARNING,line);
-        dlg.m_CompletionDetail=theSetting.m_Lang.Kai(KaiText::AudioPregapFilled);
+        ++audioPregapFills;
+    }
+    void reportAudioPregapFills() {
+        if (audioPregapFills==0) return;
+        CString detail=theSetting.m_Lang.Kai(audioPregapFills==1 ?
+            KaiText::AudioPregapFilled : KaiText::AudioPregapFillCount);
+        CString count;
+        count.Format("%d",audioPregapFills);
+        detail.Replace("{count}",count);
+        if (!dlg.m_CompletionDetail.IsEmpty()) dlg.m_CompletionDetail+="\n";
+        dlg.m_CompletionDetail+=detail;
     }
     bool zeroFillFinalSector(int track,int lba,mixed::Sector& out) {
         if (stopped() || !theSetting.m_ZeroFillFinalSector || !mode1ReadError) return false;
@@ -398,6 +561,43 @@ public:
         dlg.m_CompletionDetail+=theSetting.m_Lang.Kai(KaiText::FinalSectorFilled);
         return true;
     }
+    mixed::Mode1Tail recoverFinalMode1(const std::vector<mixed::Track>& tracks,int written,int failed,int end) {
+        if (!enableMode1TailRecovery || stopped() || !mode1TailReadError) return {};
+        showStatus(KaiText::ReadCheckMode1Tail,failed);
+        CCheckSector edc;
+        auto result=mixed::recoverMode1Tail(tracks,written,failed,end,
+            [&](int frame,mixed::Sector& sector) { return image.readSector(frame,sector); },
+            [&](int lba,mixed::Sector& sector) {
+                showStatus(KaiText::ReadRecoverMode1Tail,lba);
+                SRB_ExecSCSICmd cmd;
+                if (readMode1Recovery(lba,sector,cmd)) return mixed::Mode1TailRead::Read;
+                if (tailReadFailure(cmd))
+                    return mixed::Mode1TailRead::Uncorrectable;
+                return mixed::Mode1TailRead::Unknown;
+            },
+            [&](mixed::Sector& sector,int lba) {
+                const int msf=lba+150;
+                edc.Mode1Raw(sector.data(),BYTE(msf/4500),BYTE(msf/75%60),BYTE(msf%75));
+            },
+            [&] { return stopped(); });
+        if (!image.seekFrame(written)) {
+            outputPositionLost=true;
+            worker.m_LogWnd->AddMessage(LOG_ERROR,"Cannot restore the partial image write position.");
+            return {};
+        }
+        return result;
+    }
+    void recoveredFinalMode1(int track,const std::vector<int>& lbas) {
+        for (int lba:lbas) {
+            CString line;
+            line.Format("Track %02d LBA %d: regenerated MODE1 sector from matching first data track payload.",track,lba);
+            worker.m_LogWnd->AddMessage(LOG_WARNING,line);
+        }
+        if (!dlg.m_CompletionDetail.IsEmpty()) dlg.m_CompletionDetail+="\r\n";
+        CString detail;
+        detail.Format("%s (%d)",static_cast<LPCSTR>(theSetting.m_Lang.Kai(KaiText::RecoveredMode1Tail)),int(lbas.size()));
+        dlg.m_CompletionDetail+=detail;
+    }
     void reportBatches() {
         CString msg;
         msg.Format("Program reads: %d sectors from %d batch requests (up to %d sectors/request)",
@@ -405,6 +605,7 @@ public:
         worker.m_LogWnd->AddMessage(LOG_INFO,msg);
     }
     bool q(int lba,int track,int index,bool data) {
+        showStatus(KaiText::ReadCheckPregap);
         struct Format { int fields,sub; const char* name; };
         static const Format formats[] = {{0,2,"Q16"},{0,1,"PW96"},{0xf8,1,"raw+PW96"},{0xf8,2,"raw+Q16"}};
         qDetail.Format("SubQ LBA %d expected T%02d INDEX %02d (%s):",lba,track,index,data ? "data" : "audio");
@@ -532,8 +733,10 @@ DWORD CReadThread::ReadMixedDisc() {
     if (GetFileAttributes(img)!=INVALID_FILE_ATTRIBUTES || GetFileAttributes(cue)!=INVALID_FILE_ATTRIBUTES ||
         GetFileAttributes(cuePart)!=INVALID_FILE_ATTRIBUTES) return fail("Output exists. Choose a new name.");
     NewFile image;
-    if (!image.open(part)) return fail("Cannot create new .img.part. Choose a new name.");
-    MixedIO io(*static_cast<CSptiDriver*>(m_CD->GetAspiCtrl()),*this,dlg,image,int(tracks.size()),end);
+    const bool recoverMode1Tail=!hasReference && theSetting.m_RecoverMode1Tail;
+    if (!image.open(part,recoverMode1Tail))
+        return fail("Cannot create new .img.part. Choose a new name.");
+    MixedIO io(*static_cast<CSptiDriver*>(m_CD->GetAspiCtrl()),*this,dlg,image,int(tracks.size()),end,recoverMode1Tail);
     dlg.m_Progress.SetRange(0,100);
     m_LogWnd->AddMessage(LOG_INFO,hasReference ? "PCE-CD: reference layout" : "PCE-CD: disc layout");
 #ifdef CDM_SKIP_AUDIO_TAIL
@@ -542,10 +745,11 @@ DWORD CReadThread::ReadMixedDisc() {
 #else
     constexpr bool recoverAudioTail=true;
 #endif
-    if (!mixed::acquire(tracks,end,hasReference,io,recoverAudioTail)) {
+    if (!mixed::acquire(tracks,end,hasReference,io,recoverAudioTail,recoverMode1Tail)) {
         if (io.changed()) return fail("Disc changed during read. Discard the partial image.");
         return 0;
     }
+    io.reportAudioPregapFills();
     io.reportBatches();
     LARGE_INTEGER size;
     if (!GetFileSizeEx(image.h,&size) || size.QuadPart != LONGLONG(end-mixed::omittedCount(tracks))*2352 ||

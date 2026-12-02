@@ -23,6 +23,7 @@ public:
 	bool m_CreateChd = false;
 	bool m_DeleteChdSource = false;
 	bool m_ZeroFillFinalSector = true;
+	bool m_RecoverMode1Tail = false;
 	CStringW AvailableChdman() const;
 	CString m_RedumpDb;
 	CString AvailableRedumpDb() const;

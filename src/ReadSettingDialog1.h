@@ -34,6 +34,7 @@ public:
 	BOOL m_CreateChd=FALSE;
 	BOOL m_DeleteChdSource=FALSE;
 	BOOL m_ZeroFillFinalSector=TRUE;
+	BOOL m_RecoverMode1Tail=FALSE;
 	BOOL m_AutoDetectReadMethod;
 	CComboBox m_DataSpeed;
 	CComboBox m_AudioSpeed;
