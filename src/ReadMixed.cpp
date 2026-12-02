@@ -296,7 +296,9 @@ public:
     mixed::AudioGap findAddressedAudioGap(int first,int end,int nextEnd,int track) {
         const int evidenceStart=(std::max)(first,end-300);
         const int last=(std::min)(nextEnd-1,end+3);
-        const std::array<std::pair<int,int>,4> probes{{{290,2},{243,1},{267,2},{257,1}}};
+        const std::array<std::pair<int,int>,7> probes{{
+            {290,2},{243,1},{267,2},{257,1},{300,1},{288,1},{275,1}
+        }};
         mixed::AudioGap gap;
         auto confirmed = [&](const std::vector<mixed::QFrame>& evidence,int repaired) {
             for (int i=1;i+1<int(evidence.size());++i) {
@@ -317,7 +319,7 @@ public:
             }
             return false;
         };
-        scanGapEvidence(evidenceStart,end,last,track+1,probes,confirmed);
+        scanGapEvidence(evidenceStart,end,last,track+1,probes,confirmed,true);
         return gap;
     }
     bool findAudioPregapRemainder(int first,int end,int track) {
@@ -340,7 +342,8 @@ public:
         return !stopped() && command(audioStart,1,0x10,0,head.data(),DWORD(head.size()),cmd,1,6);
     }
     template<class Probes,class Confirm>
-    bool scanGapEvidence(int evidenceStart,int end,int last,int track,const Probes& probes,Confirm&& confirmed) {
+    bool scanGapEvidence(int evidenceStart,int end,int last,int track,const Probes& probes,Confirm&& confirmed,
+                         bool verifyTwoPayloadBits=false) {
         std::vector<mixed::QFrame> evidence(end-evidenceStart+1);
         std::vector<mixed::QFrame> priorRaw(evidence.size());
         int repaired=0;
@@ -369,9 +372,11 @@ public:
                     if (evidence[slot][0] || mixed::positionLba(frames[i-1])!=lba-1 ||
                         mixed::positionLba(frames[i+1])!=lba+1) continue;
                     const auto& raw=frames[i];
-                    if (raw==priorRaw[slot] &&
+                    if ((raw==priorRaw[slot] &&
                         (mixed::gapQFromNeighbours(raw,evidence[slot-1],evidence[slot+1],lba,track,evidence[slot]) ||
-                         mixed::gapCatalogueFromNeighbours(raw,evidence[slot-1],evidence[slot+1],lba,track,evidence[slot])))
+                         mixed::gapCatalogueFromNeighbours(raw,evidence[slot-1],evidence[slot+1],lba,track,evidence[slot]))) ||
+                        (verifyTwoPayloadBits &&
+                         mixed::gapQWithIntactCrc(priorRaw[slot],raw,frames[i-1],frames[i+1],lba,track,evidence[slot])))
                         ++repaired;
                     else priorRaw[slot]=raw;
                 }

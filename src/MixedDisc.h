@@ -244,31 +244,58 @@ bool mergeAddressedWindow(std::vector<QFrame>& evidence,int start,const Frames& 
     }
     return true;
 }
-// Only repair an interior gap position confirmed by two measured neighbours.
-// Callers require the same raw frame twice. Accept one bad bit in the payload
-// with an intact CRC, or one bad CRC bit when the whole payload agrees.
-inline bool gapQFromNeighbours(const QFrame& raw,const QFrame& left,const QFrame& right,
-                                int at,int track,QFrame& repaired) {
+inline bool predictGapPosition(const QFrame& left,const QFrame& right,int at,int track,QFrame& q) {
     bool data=bool(left[0]&0x40);
-    if (validQcrc(raw.data()) || left[0]!=right[0] ||
+    if (left[0]!=right[0] ||
         !position(left.data(),at-1,track,0,data) || !position(right.data(),at+1,track,0,data) ||
         left[6]!=0 || right[6]!=0) return false;
     int last=relativeTime(right);
     if (last<0 || relativeTime(left)!=last+2) return false;
-    QFrame q=left;
+    q=left;
     int rel=last+1, absolute=at+150;
     q[3]=bcd(rel/4500); q[4]=bcd(rel/75%60); q[5]=bcd(rel%75);
     q[7]=bcd(absolute/4500); q[8]=bcd(absolute/75%60); q[9]=bcd(absolute%75);
+    const unsigned crc=qCrc(q.data());
+    q[10]=static_cast<unsigned char>(crc>>8);
+    q[11]=static_cast<unsigned char>(crc);
+    return true;
+}
+
+inline int qPayloadBitDifferences(const QFrame& expected,const QFrame& raw) {
     int differences=0;
     for (int i=0;i<10;++i)
-        for (unsigned bits=q[i]^raw[i];bits;bits&=bits-1) ++differences;
-    const unsigned crc=qCrc(q.data());
-    const unsigned crcDifference=crc^unsigned(raw[10]*256+raw[11]);
+        for (unsigned bits=expected[i]^raw[i];bits;bits&=bits-1) ++differences;
+    return differences;
+}
+
+// Callers require the same raw frame twice. Accept one bad bit in the payload
+// with an intact CRC, or one bad CRC bit when the whole payload agrees.
+inline bool gapQFromNeighbours(const QFrame& raw,const QFrame& left,const QFrame& right,
+                                int at,int track,QFrame& repaired) {
+    QFrame q;
+    if (validQcrc(raw.data()) || !predictGapPosition(left,right,at,track,q)) return false;
+    const int differences=qPayloadBitDifferences(q,raw);
+    const unsigned crcDifference=unsigned((q[10]^raw[10])*256+(q[11]^raw[11]));
     if (differences==0) {
         if (!crcDifference || (crcDifference&(crcDifference-1))) return false;
     } else if (differences!=1 || crcDifference) return false;
-    q[10]=static_cast<unsigned char>(crc>>8);
-    q[11]=static_cast<unsigned char>(crc);
+    repaired=q;
+    return true;
+}
+
+// At a confirmed audio-to-data gap, two raw reads may differ in the payload.
+// Both original CRCs must verify the same position predicted by measured
+// neighbours. Never repair a CRC and a payload together.
+inline bool gapQWithIntactCrc(const QFrame& previous,const QFrame& raw,
+                              const QFrame& left,const QFrame& right,
+                              int at,int track,QFrame& repaired) {
+    QFrame q;
+    if (!predictGapPosition(left,right,at,track,q)) return false;
+    for (const auto* frame : {&previous,&raw}) {
+        if ((*frame)[10]!=q[10] || (*frame)[11]!=q[11]) return false;
+        const int differences=qPayloadBitDifferences(q,*frame);
+        if (differences<1 || differences>2) return false;
+    }
     repaired=q;
     return true;
 }

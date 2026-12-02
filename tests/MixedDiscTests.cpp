@@ -338,6 +338,24 @@ void catalogGapTests() {
     CHECK(mixed::position(evidence[1].data(),3503,2,0,true) && evidence[1][11]==0x1a);
     monsterRaw[11]^=1;
     CHECK(!mixed::gapQFromNeighbours(monsterRaw,monsterBefore,monsterAfter,3503,2,fixed));
+
+    // Rayxanber II, LBA 3539: the measured CRC verifies the position even
+    // though the raw payload differs in two bits.
+    const QFrame rayBefore{{0x41,2,0,0,0,0x51,0,0,0x49,0x13,0x0e,0xa2}};
+    const QFrame rayAfter{{0x41,2,0,0,0,0x49,0,0,0x49,0x15,0x68,0x13}};
+    const QFrame rayRaw{{0x49,0x82,0,0,0,0x50,0,0,0x49,0x14,0xd4,0x14}};
+    CHECK(!mixed::gapQFromNeighbours(rayRaw,rayBefore,rayAfter,3539,2,fixed));
+    CHECK(mixed::gapQWithIntactCrc(rayRaw,rayRaw,rayBefore,rayAfter,3539,2,fixed));
+    CHECK(mixed::position(fixed.data(),3539,2,0,true));
+    auto rayReread=rayRaw;
+    rayReread[0]=0x41;
+    CHECK(mixed::gapQWithIntactCrc(rayRaw,rayReread,rayBefore,rayAfter,3539,2,fixed));
+    rayReread[11]^=1;
+    CHECK(!mixed::gapQWithIntactCrc(rayRaw,rayReread,rayBefore,rayAfter,3539,2,fixed));
+    rayReread=rayRaw;
+    rayReread[0]=0x48;
+    CHECK(!mixed::gapQWithIntactCrc(rayRaw,rayReread,rayBefore,rayAfter,3539,2,fixed));
+    CHECK(!mixed::gapQWithIntactCrc(rayRaw,rayRaw,rayBefore,rayAfter,3539,3,fixed));
 }
 void pceCompatibilityTests() {
     const std::vector<mixed::Track> tracks{{0,0},{12,1,3,1},{24,0,0,2}};
