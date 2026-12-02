@@ -322,6 +322,22 @@ void catalogGapTests() {
     auto contradicted=rawFrames;
     contradicted[0][1]=3; seal(contradicted[0]);
     CHECK(!mixed::mergeGapFrames(evidence,contradicted,{},3415,2,repairs));
+
+    // Monster Lair returns the previous decoded position for LBA 3503.
+    // The raw position agrees with both neighbours, with one wrong CRC bit.
+    const QFrame monsterBefore{{0x41,2,0,0,1,0x18,0,0,0x48,0x52,0x99,0xc2}};
+    const QFrame monsterAfter{{0x41,2,0,0,1,0x16,0,0,0x48,0x54,0x36,0xac}};
+    QFrame monsterRaw{{0x41,2,0,0,1,0x17,0,0,0x48,0x53,0xec,0x18}};
+    evidence.assign(3,{});
+    decoded={monsterBefore,monsterBefore,monsterAfter};
+    rawFrames={monsterBefore,monsterRaw,monsterAfter};
+    repairs=0;
+    CHECK(mixed::mergeGapFrames(evidence,decoded,{},3502,2,repairs));
+    CHECK(mixed::mergeGapFrames(evidence,rawFrames,{},3502,2,repairs) && !evidence[1][0]);
+    CHECK(mixed::mergeGapFrames(evidence,rawFrames,rawFrames,3502,2,repairs) && repairs==1);
+    CHECK(mixed::position(evidence[1].data(),3503,2,0,true) && evidence[1][11]==0x1a);
+    monsterRaw[11]^=1;
+    CHECK(!mixed::gapQFromNeighbours(monsterRaw,monsterBefore,monsterAfter,3503,2,fixed));
 }
 void pceCompatibilityTests() {
     const std::vector<mixed::Track> tracks{{0,0},{12,1,3,1},{24,0,0,2}};

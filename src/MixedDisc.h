@@ -130,13 +130,16 @@ inline std::array<unsigned char,12> unpackQ(const unsigned char* pw) {
         q[i/8] |= ((pw[i]>>6)&1) << (7-i%8);
     return q;
 }
-inline bool validQcrc(const unsigned char* q) {
+inline unsigned qCrc(const unsigned char* q) {
     unsigned crc = 0;
     for (int i=0; i<10; ++i) {
         crc ^= unsigned(q[i]) << 8;
         for (int bit=0; bit<8; ++bit) crc = (crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0);
     }
-    return ((~crc)&0xffff) == unsigned(q[10]*256 + q[11]);
+    return (~crc)&0xffff;
+}
+inline bool validQcrc(const unsigned char* q) {
+    return qCrc(q) == unsigned(q[10]*256 + q[11]);
 }
 inline bool validPosition(const unsigned char* q, int lba) {
     return (q[0]&15) == 1 && address(q+7,lba) && validQcrc(q);
@@ -241,9 +244,9 @@ bool mergeAddressedWindow(std::vector<QFrame>& evidence,int start,const Frames& 
     }
     return true;
 }
-// Only repair evidence about an interior gap position. Keep the recorded
-// CRC, and require the two measured position neighbours to predict all ten
-// payload bytes to within exactly one bit of the raw subchannel.
+// Only repair an interior gap position confirmed by two measured neighbours.
+// Callers require the same raw frame twice. Accept one bad bit in the payload
+// with an intact CRC, or one bad CRC bit when the whole payload agrees.
 inline bool gapQFromNeighbours(const QFrame& raw,const QFrame& left,const QFrame& right,
                                 int at,int track,QFrame& repaired) {
     bool data=bool(left[0]&0x40);
@@ -256,11 +259,16 @@ inline bool gapQFromNeighbours(const QFrame& raw,const QFrame& left,const QFrame
     int rel=last+1, absolute=at+150;
     q[3]=bcd(rel/4500); q[4]=bcd(rel/75%60); q[5]=bcd(rel%75);
     q[7]=bcd(absolute/4500); q[8]=bcd(absolute/75%60); q[9]=bcd(absolute%75);
-    q[10]=raw[10]; q[11]=raw[11];
     int differences=0;
     for (int i=0;i<10;++i)
         for (unsigned bits=q[i]^raw[i];bits;bits&=bits-1) ++differences;
-    if (differences!=1 || !validQcrc(q.data())) return false;
+    const unsigned crc=qCrc(q.data());
+    const unsigned crcDifference=crc^unsigned(raw[10]*256+raw[11]);
+    if (differences==0) {
+        if (!crcDifference || (crcDifference&(crcDifference-1))) return false;
+    } else if (differences!=1 || crcDifference) return false;
+    q[10]=static_cast<unsigned char>(crc>>8);
+    q[11]=static_cast<unsigned char>(crc);
     repaired=q;
     return true;
 }
