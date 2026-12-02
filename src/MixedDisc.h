@@ -570,6 +570,10 @@ bool acquire(std::vector<Track>& tracks, int leadout, bool hasReference, IO& io,
                         io.streamGap(t.start,lba,end,i+1)) gap=end-lba;
                     else if (!confirmedAudioTail)
                         gap = verifiedGap(query, lba, i+1, t, *next, tryAudioPregap ? &confirmedAudioTail : nullptr);
+                    if (!gap && audioToData && next->mode!=2 && !recoverAudioTail && lba>t.start) {
+                        const int nextEnd=i+2<int(tracks.size()) ? tracks[i+2].start : leadout;
+                        gap=io.retryAudioDataBoundary(t.start,lba,end,nextEnd,i+1);
+                    }
                 }
                 if (!gap && confirmedAudioTail && (preconfirmedAudio || io.audioPregapQError()) && !io.stopped()) {
                     if (preconfirmedAudio && !io.prepareAudioPregap(end))
@@ -593,8 +597,8 @@ bool acquire(std::vector<Track>& tracks, int leadout, bool hasReference, IO& io,
                     break;
                 }
                 if (!gap) return io.fail(i+1, lba, "sector read failed");
-                // verifiedGap requires every INDEX 00 frame to have the
-                // next track's control flag. A CD-DA reply cannot override it.
+                // Only drop sectors after the next track's INDEX 00 has been
+                // confirmed. A CD-DA reply alone cannot establish the boundary.
                 const int discard = lba - (end-gap);
                 if (discard && !io.trim(written-discard)) return io.fail(i+1,lba,"image truncate failed");
                 written -= discard;

@@ -30,6 +30,7 @@ struct FakeDrive {
     mixed::Mode1Tail recoverFinalMode1(const std::vector<mixed::Track>&,int,int,int) { return {}; }
     void recoveredFinalMode1(int,const std::vector<int>&) {}
     bool streamGap(int,int,int,int) { return false; }
+    int retryAudioDataBoundary(int,int,int,int,int) { return 0; }
     mixed::AudioGap findAudioGap(int,int,int,int) {
         mixed::AudioGap gap{preconfirmed,firstData};
         if (prefixAt>=0) {
@@ -194,6 +195,37 @@ void repeatedAudioPregapRecoveryTests() {
     unverified.confirmSecond=false;
     CHECK(!mixed::acquire(tracks,2*Base::end,false,unverified,false));
     CHECK(unverified.recovered==std::vector<int>({Base::first}));
+}
+
+void shiftedBoundaryRetryTests() {
+    struct Drive : FakeDrive {
+        bool verified=false;
+        int retries=0;
+        int retryAudioDataBoundary(int start,int failed,int end,int nextEnd,int track) {
+            CHECK(start==0 && failed==9 && end==12 && nextEnd==16 && track==1);
+            ++retries;
+            return verified ? 4 : 0;
+        }
+    };
+    const std::vector<mixed::Track> layout{{0,0},{12,-1}};
+    auto tracks=layout;
+    Drive normal;
+    CHECK(mixed::acquire(tracks,16,false,normal,false));
+    CHECK(normal.retries==0);
+
+    tracks=layout;
+    Drive recovered;
+    recovered.badQ=9;
+    recovered.verified=true;
+    CHECK(mixed::acquire(tracks,16,false,recovered,false));
+    CHECK(recovered.retries==1 && tracks[1].omitted==4);
+    CHECK(recovered.kept==std::vector<int>({0,1,2,3,4,5,6,7,12,13,14,15}));
+
+    tracks=layout;
+    Drive failed;
+    failed.badQ=9;
+    CHECK(!mixed::acquire(tracks,16,false,failed,false));
+    CHECK(failed.retries==1 && tracks[1].omitted==0 && failed.kept.size()==9);
 }
 
 void catalogGapTests() {
@@ -410,7 +442,8 @@ void tests() {
         std::vector<mixed::Track> tracks{{0,0},{12,1,4}};
         CHECK(!mixed::acquire(tracks,16,true,drive,false) && drive.filledLba==-1);
     }
-    catalogGapTests();
+        catalogGapTests();
+        shiftedBoundaryRetryTests();
     pceCompatibilityTests();
     using mixed::Track;
     std::vector<Track> initial{{0,0},{12,-1}}, tracks = initial;
