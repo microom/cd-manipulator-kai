@@ -546,3 +546,13 @@ Reading sectors after the error block.
 #Kai.ChdExists=A CHD with this name already exists.
 #Kai.ChdCancelled=CHD creation cancelled.
 #Kai.ChdFailed=CHD creation failed.
+#Kai.RecoverMode1Tail=Recover unreadable tail from first data track
+#Kai.RecoveredMode1Tail=MODE1 tail sectors reconstructed from the first data track.
+#Kai.AudioPregapFillCount=Audio pregaps zero-filled at {count} boundaries ({count} sectors total).
+#Kai.ReadCheckPregap=Checking pregap position
+#Kai.ReadPregapAudio=Reading pregap audio
+#Kai.ReadRetrySector=Retrying sector read
+#Kai.ReadFinalSector=Reading final sector
+#Kai.ReadCheckMode1Tail=Checking if the MODE1 tail can be recovered
+#Kai.ReadRecoverMode1Tail=Recovering the MODE1 tail sector
+#Kai.ReadScanErrors=Scanning unreadable sectors

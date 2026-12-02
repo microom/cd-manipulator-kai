@@ -482,7 +482,9 @@ bool CReadThread::ReadCD(MSFAddress Start, MSFAddress End,int TrackType,bool all
 		} else if(TrackType == TRACKTYPE_DATA){
 			RetFlag = m_CD->ReadCDRaw(msf,Buffer);
 			if(RetFlag == false && (lba+150) >= lbaEnd){
+				Dlg->SetReadStatus(KaiText::ReadRetrySector,int(lba)-150);
 				RetFlag = m_CD->ReadCDAudio(msf,Buffer);
+				Dlg->ClearReadStatus();
 				if(RetFlag){
 					TrackType = TRACKTYPE_AUDIO;
 				}
@@ -490,7 +492,9 @@ bool CReadThread::ReadCD(MSFAddress Start, MSFAddress End,int TrackType,bool all
 		} else {
 			RetFlag = m_CD->ReadCDAudio(msf,Buffer);
 			if(RetFlag == false && (lba+150) >= lbaEnd){
+				Dlg->SetReadStatus(KaiText::ReadRetrySector,int(lba)-150);
 				RetFlag = m_CD->ReadCDRaw(msf,Buffer);
+				Dlg->ClearReadStatus();
 				if(RetFlag){
 					TrackType = TRACKTYPE_DATA;
 				}
@@ -577,7 +581,9 @@ bool CReadThread::ReadCD(MSFAddress Start, MSFAddress End,int TrackType,bool all
 			if(BurstErrorCount > theSetting.m_BurstErrorCount && theSetting.m_BurstErrorScan){
 				DWORD ErrorStart;
 				ErrorStart = lba;
+				Dlg->SetReadStatus(KaiText::ReadScanErrors,int(lba)-150);
 				lba = BurstErrorScan(lba,End.GetByLBA(),TrackType,TrackMode);
+				Dlg->ClearReadStatus();
 				m_ErrorCount += lba - ErrorStart;
 			}
 		} else {

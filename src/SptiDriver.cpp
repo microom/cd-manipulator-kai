@@ -113,7 +113,7 @@ void CSptiDriver::ExecuteCommand(SRB_ExecSCSICmd &cmd)
 	Execute(cmd,0xffff);
 }
 
-void CSptiDriver::Execute(SRB_ExecSCSICmd &cmd, DWORD timeout)
+void CSptiDriver::Execute(SRB_ExecSCSICmd &cmd, DWORD timeout, DWORD* readError)
 {
 	DWORD BytesReturned;
 	DWORD CommandLength;
@@ -156,6 +156,7 @@ void CSptiDriver::Execute(SRB_ExecSCSICmd &cmd, DWORD timeout)
 	CommandLength = sizeof(SCSI_PASS_THROUGH_DIRECT_WITH_BUFFER);
 	Status = DeviceIoControl(m_hDevice,IOCTL_SCSI_PASS_THROUGH_DIRECT,
 		&m_SptiCmd,CommandLength,&m_SptiCmd,CommandLength,&BytesReturned,NULL);
+	if(readError) *readError=Status ? ERROR_SUCCESS : GetLastError();
 
 	if(Status && m_SptiCmd.sptd.ScsiStatus == 0){
 		cmd.SRB_Status = SS_COMP;
@@ -171,9 +172,9 @@ void CSptiDriver::Execute(SRB_ExecSCSICmd &cmd, DWORD timeout)
 	return;
 }
 
-bool CSptiDriver::ExactRead(SRB_ExecSCSICmd &cmd, DWORD timeout)
+bool CSptiDriver::ExactRead(SRB_ExecSCSICmd &cmd, DWORD timeout, DWORD* readError)
 {
-	Execute(cmd,timeout);
+	Execute(cmd,timeout,readError);
 	return cmd.SRB_Status == SS_COMP && m_SptiCmd.sptd.DataTransferLength == cmd.SRB_BufLen;
 }
 

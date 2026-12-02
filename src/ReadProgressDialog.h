@@ -6,6 +6,8 @@
 #include "afxcmn.h"
 #include "afxwin.h"
 
+enum class KaiText;
+
 // CReadProgressDialog ダイアログ
 
 class CReadProgressDialog : public CDialog
@@ -50,4 +52,7 @@ public:
 	afx_msg void OnUpdateDialog();
 	void SetTrackProgress(int current,int total);
 	afx_msg LRESULT OnTrackProgress(WPARAM current,LPARAM total);
+	void SetReadStatus(KaiText status,int lba=-1);
+	void ClearReadStatus();
+	afx_msg LRESULT OnReadStatus(WPARAM status,LPARAM lba);
 };

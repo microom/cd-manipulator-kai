@@ -47,6 +47,16 @@ enum class KaiText
 	ChdExists,
 	ChdCancelled,
 	ChdFailed,
+	RecoverMode1Tail,
+	RecoveredMode1Tail,
+	AudioPregapFillCount,
+	ReadCheckPregap,
+	ReadPregapAudio,
+	ReadRetrySector,
+	ReadFinalSector,
+	ReadCheckMode1Tail,
+	ReadRecoverMode1Tail,
+	ReadScanErrors,
 	Count
 };
 

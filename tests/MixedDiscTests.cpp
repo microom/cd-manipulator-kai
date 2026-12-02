@@ -24,7 +24,11 @@ struct FakeDrive {
     bool stopped() { return cancel; }
     bool audioPregapReadError() { return false; }
     bool audioPregapQError() { return false; }
+    bool findAudioPregapRemainder(int,int,int) { return false; }
+    bool prepareAudioPregap(int) { return false; }
     void filledAudioPregap(int,int) {}
+    mixed::Mode1Tail recoverFinalMode1(const std::vector<mixed::Track>&,int,int,int) { return {}; }
+    void recoveredFinalMode1(int,const std::vector<int>&) {}
     bool streamGap(int,int,int,int) { return false; }
     mixed::AudioGap findAudioGap(int,int,int,int) {
         mixed::AudioGap gap{preconfirmed,firstData};
@@ -76,10 +80,15 @@ struct AudioPregapDrive : FakeDrive {
     int failed=first, anotherFailure=-1, missingOtherQ=-1, filled=-1;
     bool recognizedPce=true, precedingData=true, readError=true, qError=true, qAtBoundary=false;
     int lastQ=-1;
+    bool confirmedRemainder=false, audioStartReadable=true;
     std::vector<mixed::Sector> bytes;
 
     bool audioPregapReadError() const { return readError; }
     bool audioPregapQError() const { return qError && lastQ==first && !qAtBoundary; }
+    bool findAudioPregapRemainder(int lba,int end,int track) {
+        return confirmedRemainder && lba==first && end==next && track==2;
+    }
+    bool prepareAudioPregap(int start) { return audioStartReadable && start==next; }
     void filledAudioPregap(int track,int lba) { CHECK(track==2); filled=lba; }
     bool read(int lba,int,int,mixed::Sector& s) {
         if (lba==failed || lba==anotherFailure) return false;
@@ -132,6 +141,11 @@ void audioPregapRecoveryTests() {
     drive=AudioPregapDrive(); drive.readError=false; verifyStops(drive);
     drive=AudioPregapDrive(); drive.qError=false; verifyStops(drive);
 
+    tracks=layout; drive=AudioPregapDrive(); drive.qError=false; drive.confirmedRemainder=true;
+    CHECK(mixed::acquire(tracks,end,false,drive,false));
+    CHECK(drive.filled==first && tracks[1].storedGap==150 && drive.bytes.size()==end);
+    drive=AudioPregapDrive(); drive.confirmedRemainder=true; drive.audioStartReadable=false; verifyStops(drive);
+
     tracks=layout; drive=AudioPregapDrive(); drive.qAtBoundary=true;
     CHECK(mixed::acquire(tracks,end,false,drive,false));
     CHECK(drive.filled==-1 && tracks[1].omitted==150 && tracks[1].storedGap==0);
@@ -139,6 +153,47 @@ void audioPregapRecoveryTests() {
     CHECK(mixed::acquire(tracks,end,false,drive,false));
     CHECK(drive.filled==-1 && tracks[1].omitted==0 && tracks[1].storedGap==150);
     CHECK(drive.bytes.size()==end && drive.bytes[first][0]==first);
+}
+
+void repeatedAudioPregapRecoveryTests() {
+    using Base = AudioPregapDrive;
+    struct Drive : Base {
+        std::vector<int> recovered;
+        bool confirmSecond=true;
+        bool read(int lba,int mode,int batchEnd,mixed::Sector& sector) {
+            const int local=lba>=end ? lba-end : lba;
+            if (!Base::read(local,mode,batchEnd,sector)) return false;
+            if (lba>=end && local<first) {
+                const int address=lba+150;
+                sector[12]=mixed::bcd(address/4500);
+                sector[13]=mixed::bcd(address/75%60);
+                sector[14]=mixed::bcd(address%75);
+            }
+            return true;
+        }
+        bool readAudioTail(int lba,int,int,mixed::Sector& sector) { return read(lba,0,0,sector); }
+        bool findAudioPregapRemainder(int lba,int to,int track) {
+            return (lba==first && to==next && track==2) ||
+                   (confirmSecond && lba==end+first && to==end+next && track==4);
+        }
+        bool prepareAudioPregap(int start) { return start==next || start==end+next; }
+        void filledAudioPregap(int,int lba) { recovered.push_back(lba); }
+        bool q(int lba,int track,int index,bool data) {
+            return lba>=end ? Base::q(lba-end,track-2,index,data) : Base::q(lba,track,index,data);
+        }
+    };
+    const std::vector<mixed::Track> layout{{0,-1},{Base::next,0},{Base::end,-1},{Base::end+Base::next,0}};
+    auto tracks=layout;
+    Drive proven;
+    CHECK(mixed::acquire(tracks,2*Base::end,false,proven,false));
+    CHECK(proven.recovered==std::vector<int>({Base::first,Base::end+Base::first}));
+    CHECK(tracks[1].storedGap==150 && tracks[3].storedGap==150);
+
+    tracks=layout;
+    Drive unverified;
+    unverified.confirmSecond=false;
+    CHECK(!mixed::acquire(tracks,2*Base::end,false,unverified,false));
+    CHECK(unverified.recovered==std::vector<int>({Base::first}));
 }
 
 void catalogGapTests() {
@@ -225,6 +280,32 @@ void catalogGapTests() {
     finalGap[0]=2; seal(finalGap); CHECK(!mixed::streamConfirmsGap(stream,3365,1));
     finalGap[0]=0x42; seal(finalGap);
     stream[3]={}; CHECK(!mixed::streamConfirmsGap(stream,3365,1));
+
+    // L-Dis returns a duplicated decoded Q frame for this damaged catalogue
+    // frame. The adjacent positions and its original CRC verify the repair.
+    const QFrame ldisBefore{{0x41,2,0,0,1,0x24,0,0,0x48,0x40,0x2c,0x74}};
+    const QFrame ldisAfter{{0x41,2,0,0,1,0x22,0,0,0x48,0x42,0xc1,0xb3}};
+    QFrame ldisRaw{{0x42,0,0,0,0,0,0,0,8,0x41,0x0b,0x8a}};
+    CHECK(mixed::gapCatalogueFromNeighbours(ldisRaw,ldisBefore,ldisAfter,3491,2,fixed));
+    CHECK(fixed[8]==0 && mixed::addressedStreamQ(fixed,3491));
+    CHECK(!mixed::gapCatalogueFromNeighbours(ldisRaw,ldisBefore,ldisAfter,3491,3,fixed));
+    ldisRaw[7]^=1;
+    CHECK(!mixed::gapCatalogueFromNeighbours(ldisRaw,ldisBefore,ldisAfter,3491,2,fixed));
+
+    const int audioStart=167294;
+    std::vector<QFrame> audio;
+    for (int lba=audioStart-149;lba<=audioStart;++lba) {
+        const int countdown=lba==audioStart ? 0 : audioStart-lba-1;
+        const int absolute=lba+150;
+        QFrame frame{{1,0x32,static_cast<unsigned char>(lba==audioStart),0,
+                       mixed::bcd(countdown/75),mixed::bcd(countdown%75),0,
+                       mixed::bcd(absolute/4500),mixed::bcd(absolute/75%60),mixed::bcd(absolute%75),0,0}};
+        seal(frame);
+        audio.push_back(frame);
+    }
+    CHECK(mixed::confirmsAudioPregapRemainder(audio,audioStart,32));
+    audio[18]={};
+    CHECK(!mixed::confirmsAudioPregapRemainder(audio,audioStart,32));
 
     // Last Armageddon: the three damaged raw frames repeat between reads.
     // Their on-disc CRC and the adjacent positions confirm the replacements.
@@ -354,6 +435,13 @@ void tests() {
     CHECK(mixed::cue("cobra.img",preflightTracks).find("PREGAP 00:00:02\r\n    INDEX 00 00:00:08\r\n    INDEX 01 00:00:10")!=std::string::npos);
     preflightTracks=initial; preflight.writeFail=11;
     CHECK(!mixed::acquire(preflightTracks,16,false,preflight,false));
+    preflightTracks=initial; preflight=FakeDrive(); preflight.preconfirmed=4;
+    // The audio portion of a verified pregap can be readable and non-silent.
+    // The normal read still keeps it virtual, preserving the track layout.
+    preflight.unreadable=-1; preflight.audioEnd=12;
+    CHECK(mixed::acquire(preflightTracks,16,false,preflight,false));
+    CHECK(preflightTracks[1].omitted==4 && preflight.probes.empty());
+    CHECK(preflight.kept==std::vector<int>({0,1,2,3,4,5,6,7,12,13,14,15}));
     tracks[1].omitted=4; // input reference omits the whole gap
     auto text=mixed::cue("a.bin",tracks);
     CHECK(text.find("PREGAP 00:00:04\r\n    INDEX 01 00:00:08")!=std::string::npos);
@@ -518,10 +606,141 @@ void replay(const char* cue,const char* image,const char* tails=nullptr,const ch
     }
     std::cout << drive.count << " x 2352 bytes matched\n";
 }
+static void mode1TailRecoveryTests() {
+    using mixed::Mode1TailRead;
+    const int first=100, last=600, prefix=80, missing=11;
+    const int failure=last+prefix, end=failure+missing;
+    const std::vector<mixed::Track> tracks{{0,0},{first,1,17},{300,0,10,5},{last,1,23}};
+    const auto rebuild=[](mixed::Sector& s,int lba) {
+        const int msf=lba+150;
+        std::fill(s.begin()+1,s.begin()+11,255);
+        s[12]=mixed::bcd(msf/4500); s[13]=mixed::bcd(msf/75%60); s[14]=mixed::bcd(msf%75); s[15]=1;
+        s.back()=static_cast<unsigned char>(s[16]^s[14]);
+    };
+    const auto sector=[&](int lba,int offset) {
+        mixed::Sector s{};
+        s[16]=static_cast<unsigned char>(offset+1);
+        rebuild(s,lba);
+        return s;
+    };
+    const int firstOffset=first-17, lastOffset=last-17-10-23;
+    const int written=lastOffset+prefix;
+    std::vector<mixed::Sector> image(written);
+    for (int i=0;i<prefix+missing;++i) image[firstOffset+i]=sector(first+i,i);
+    for (int i=0;i<prefix;++i) image[lastOffset+i]=sector(last+i,i);
+    auto readImage=[&](int at,mixed::Sector& s) {
+        if (at<0 || at>=written) return false;
+        s=image[at];
+        return true;
+    };
+    int discReads=0;
+    bool unknown=false, cancelled=false, different=false;
+    const auto readDisc=[&](int at,mixed::Sector& s) {
+        ++discReads;
+        if (unknown && at==failure+4) return Mode1TailRead::Unknown;
+        if (at!=failure+2) return Mode1TailRead::Uncorrectable;
+        s=sector(at,at-last);
+        s[100]=different ? 1 : 0;
+        s.back()=255; // The original returned raw bytes must survive, even with different ECC.
+        return Mode1TailRead::Read;
+    };
+    const auto recover=[&](int until) {
+        return mixed::recoverMode1Tail(tracks,written,failure,until,readImage,readDisc,rebuild,
+                                       [&] { return cancelled; });
+    };
+    auto recovered=recover(end);
+    CHECK(recovered.sectors.size()==missing && recovered.reconstructed.size()==missing-1);
+    CHECK(discReads==missing && recovered.reconstructed.front()==failure && recovered.reconstructed.back()==end-1);
+    CHECK(recovered.sectors.front()==sector(failure,prefix) && recovered.sectors[2].back()==255);
+    CHECK(recovered.sectors.back()==sector(end-1,prefix+missing-1));
+    CHECK(recover(failure+mixed::maxRecoveredMode1Tail+1).sectors.empty());
+    unknown=true; CHECK(recover(end).sectors.empty()); unknown=false;
+    different=true; CHECK(recover(end).sectors.empty()); different=false;
+    cancelled=true; CHECK(recover(end).sectors.empty()); cancelled=false;
+    image[lastOffset+20][16]^=1;
+    discReads=0; CHECK(recover(end).sectors.empty() && discReads==0);
+    image[lastOffset+20][16]^=1;
+    image[firstOffset+prefix].back()^=1;
+    CHECK(recover(end).sectors.empty());
+}
+
+static void tailRecoveryOptionTests() {
+    struct Drive : FakeDrive {
+        int dataFailure=47;
+        bool pce=true;
+        bool tailCalled=false, reported=false;
+        bool q(int,int,int,bool) { return false; }
+        bool read(int lba,int,int,mixed::Sector& s) {
+            if (lba==dataFailure) return false;
+            s={};
+            if ((lba>=10 && lba<20) || lba>=40) {
+                std::fill(s.begin()+1,s.begin()+11,255);
+                s[13]=mixed::bcd((lba+150)/75);
+                s[14]=mixed::bcd((lba+150)%75);
+                s[15]=1;
+            }
+            if (lba==11 && pce) {
+                const std::string marker="PC Engine CD-ROM SYSTEM";
+                std::copy(marker.begin(),marker.end(),s.begin()+48);
+            }
+            s.back()=static_cast<unsigned char>(lba);
+            return true;
+        }
+        mixed::Mode1Tail recoverFinalMode1(const std::vector<mixed::Track>& tracks,int written,int at,int end) {
+            CHECK(written==47 && at==47 && end==50 && tracks.back().omitted==0);
+            tailCalled=true;
+            mixed::Mode1Tail result;
+            for (;at<end;++at) {
+                result.sectors.emplace_back();
+                result.sectors.back().back()=static_cast<unsigned char>(at);
+                result.reconstructed.push_back(at);
+            }
+            return result;
+        }
+        void recoveredFinalMode1(int track,const std::vector<int>& lbas) {
+            CHECK(track==4 && lbas==std::vector<int>({47,48,49}));
+            reported=true;
+        }
+    };
+
+    const std::vector<mixed::Track> layout{{0,0},{10,-1},{20,0},{40,-1}};
+    auto tracks=layout;
+    Drive disabled;
+    CHECK(!mixed::acquire(tracks,50,false,disabled,false));
+    CHECK(!disabled.tailCalled && !disabled.reported && disabled.kept.size()==47);
+
+    tracks=layout;
+    Drive enabled;
+    CHECK(mixed::acquire(tracks,50,false,enabled,false,true));
+    CHECK(enabled.tailCalled && enabled.reported && enabled.kept.size()==50);
+
+    tracks=layout;
+    Drive legacyZeroFill;
+    legacyZeroFill.dataFailure=49;
+    legacyZeroFill.allowFinalFill=true;
+    CHECK(mixed::acquire(tracks,50,false,legacyZeroFill,false));
+    CHECK(!legacyZeroFill.tailCalled && legacyZeroFill.filledLba==49 && legacyZeroFill.kept.back()==0);
+
+    tracks=layout;
+    Drive normal;
+    normal.dataFailure=-1;
+    CHECK(mixed::acquire(tracks,50,false,normal,false,true));
+    CHECK(!normal.tailCalled && normal.kept.size()==50);
+
+    tracks=layout;
+    Drive other;
+    other.pce=false;
+    CHECK(!mixed::acquire(tracks,50,false,other,false,true));
+    CHECK(!other.tailCalled);
+}
+
 int main(int argc,char** argv) {
     try {
         tests();
         audioPregapRecoveryTests();
+        repeatedAudioPregapRecoveryTests();
+        mode1TailRecoveryTests();
+        tailRecoveryOptionTests();
         if (argc==3) replay(argv[1],argv[2]);
         else if (argc==5) replay(argv[1],argv[2],argv[3],argv[4]);
         else CHECK(argc==1);

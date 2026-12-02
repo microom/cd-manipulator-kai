@@ -551,3 +551,13 @@ CD-TEXTは存在しません。
 #Kai.ChdExists=同名の CHD が既にあります。
 #Kai.ChdCancelled=CHD の生成を中断しました。
 #Kai.ChdFailed=CHD の生成に失敗しました。
+#Kai.RecoverMode1Tail=読めない末尾を先頭データトラックから復元
+#Kai.RecoveredMode1Tail=先頭データトラックから末尾セクタを復元しました。
+#Kai.AudioPregapFillCount=音声プリギャップを0補完しました（{count}か所・計{count}セクタ）。
+#Kai.ReadCheckPregap=プリギャップの位置を確認中
+#Kai.ReadPregapAudio=プリギャップの音声を読み取り中
+#Kai.ReadRetrySector=セクタを読み直し中
+#Kai.ReadFinalSector=最終セクタを読み取り中
+#Kai.ReadCheckMode1Tail=末尾を復元できるか確認中
+#Kai.ReadRecoverMode1Tail=末尾のMODE1セクタを復元中
+#Kai.ReadScanErrors=読み取れない区間を調査中

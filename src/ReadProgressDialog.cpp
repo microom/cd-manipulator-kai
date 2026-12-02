@@ -9,6 +9,7 @@
 
 namespace {
 constexpr UINT TrackProgressMessage=WM_APP+1;
+constexpr UINT ReadStatusMessage=WM_APP+2;
 constexpr UINT_PTR ElapsedTimerId=1;
 }
 
@@ -47,6 +48,7 @@ BEGIN_MESSAGE_MAP(CReadProgressDialog, CDialog)
 	ON_COMMAND(ID_WINDOW_CLOSE, OnWindowClose)
 	ON_COMMAND(ID_UPDATE_DIALOG, OnUpdateDialog)
 	ON_MESSAGE(TrackProgressMessage, OnTrackProgress)
+	ON_MESSAGE(ReadStatusMessage, OnReadStatus)
 	ON_WM_TIMER()
 END_MESSAGE_MAP()
 
@@ -170,6 +172,7 @@ void CReadProgressDialog::OnWindowClose()
 {
 	// TODO : ここにコマンド ハンドラ コードを追加します。
 	m_Thread.StopThread();
+	SetDlgItemText(IDC_READ_STATUS,"");
 	if (m_ElapsedTimer) {
 		KillTimer(m_ElapsedTimer);
 		m_ElapsedTimer=0;
@@ -236,4 +239,29 @@ LRESULT CReadProgressDialog::OnTrackProgress(WPARAM current,LPARAM total)
 	m_ShowTrackProgress = true;
 	SetDlgItemText(IDC_MULTI,progress);
 	return 0;
+}
+
+void CReadProgressDialog::SetReadStatus(KaiText status,int lba)
+{
+    PostMessage(ReadStatusMessage,static_cast<WPARAM>(status),lba);
+}
+
+void CReadProgressDialog::ClearReadStatus()
+{
+    SetReadStatus(KaiText::Count);
+}
+
+LRESULT CReadProgressDialog::OnReadStatus(WPARAM status,LPARAM lba)
+{
+    CString text;
+    if (status<static_cast<WPARAM>(KaiText::Count)) {
+        text=theSetting.m_Lang.Kai(static_cast<KaiText>(status));
+        if (lba>=0) {
+            CString position;
+            position.Format("  (LBA %d)",static_cast<int>(lba));
+            text+=position;
+        }
+    }
+    SetDlgItemText(IDC_READ_STATUS,text);
+    return 0;
 }
