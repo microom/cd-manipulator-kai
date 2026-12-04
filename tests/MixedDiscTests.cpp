@@ -30,6 +30,7 @@ struct FakeDrive {
     mixed::Mode1Tail recoverFinalMode1(const std::vector<mixed::Track>&,int,int,int) { return {}; }
     void recoveredFinalMode1(int,const std::vector<int>&) {}
     bool streamGap(int,int,int,int) { return false; }
+    int retryAudioDataBoundary(int,int,int,int,int) { return 0; }
     mixed::AudioGap findAudioGap(int,int,int,int) {
         mixed::AudioGap gap{preconfirmed,firstData};
         if (prefixAt>=0) {
@@ -196,6 +197,37 @@ void repeatedAudioPregapRecoveryTests() {
     CHECK(unverified.recovered==std::vector<int>({Base::first}));
 }
 
+void shiftedBoundaryRetryTests() {
+    struct Drive : FakeDrive {
+        bool verified=false;
+        int retries=0;
+        int retryAudioDataBoundary(int start,int failed,int end,int nextEnd,int track) {
+            CHECK(start==0 && failed==9 && end==12 && nextEnd==16 && track==1);
+            ++retries;
+            return verified ? 4 : 0;
+        }
+    };
+    const std::vector<mixed::Track> layout{{0,0},{12,-1}};
+    auto tracks=layout;
+    Drive normal;
+    CHECK(mixed::acquire(tracks,16,false,normal,false));
+    CHECK(normal.retries==0);
+
+    tracks=layout;
+    Drive recovered;
+    recovered.badQ=9;
+    recovered.verified=true;
+    CHECK(mixed::acquire(tracks,16,false,recovered,false));
+    CHECK(recovered.retries==1 && tracks[1].omitted==4);
+    CHECK(recovered.kept==std::vector<int>({0,1,2,3,4,5,6,7,12,13,14,15}));
+
+    tracks=layout;
+    Drive failed;
+    failed.badQ=9;
+    CHECK(!mixed::acquire(tracks,16,false,failed,false));
+    CHECK(failed.retries==1 && tracks[1].omitted==0 && failed.kept.size()==9);
+}
+
 void catalogGapTests() {
     using mixed::QFrame;
     using mixed::QMatch;
@@ -322,6 +354,40 @@ void catalogGapTests() {
     auto contradicted=rawFrames;
     contradicted[0][1]=3; seal(contradicted[0]);
     CHECK(!mixed::mergeGapFrames(evidence,contradicted,{},3415,2,repairs));
+
+    // Monster Lair returns the previous decoded position for LBA 3503.
+    // The raw position agrees with both neighbours, with one wrong CRC bit.
+    const QFrame monsterBefore{{0x41,2,0,0,1,0x18,0,0,0x48,0x52,0x99,0xc2}};
+    const QFrame monsterAfter{{0x41,2,0,0,1,0x16,0,0,0x48,0x54,0x36,0xac}};
+    QFrame monsterRaw{{0x41,2,0,0,1,0x17,0,0,0x48,0x53,0xec,0x18}};
+    evidence.assign(3,{});
+    decoded={monsterBefore,monsterBefore,monsterAfter};
+    rawFrames={monsterBefore,monsterRaw,monsterAfter};
+    repairs=0;
+    CHECK(mixed::mergeGapFrames(evidence,decoded,{},3502,2,repairs));
+    CHECK(mixed::mergeGapFrames(evidence,rawFrames,{},3502,2,repairs) && !evidence[1][0]);
+    CHECK(mixed::mergeGapFrames(evidence,rawFrames,rawFrames,3502,2,repairs) && repairs==1);
+    CHECK(mixed::position(evidence[1].data(),3503,2,0,true) && evidence[1][11]==0x1a);
+    monsterRaw[11]^=1;
+    CHECK(!mixed::gapQFromNeighbours(monsterRaw,monsterBefore,monsterAfter,3503,2,fixed));
+
+    // Rayxanber II, LBA 3539: the measured CRC verifies the position even
+    // though the raw payload differs in two bits.
+    const QFrame rayBefore{{0x41,2,0,0,0,0x51,0,0,0x49,0x13,0x0e,0xa2}};
+    const QFrame rayAfter{{0x41,2,0,0,0,0x49,0,0,0x49,0x15,0x68,0x13}};
+    const QFrame rayRaw{{0x49,0x82,0,0,0,0x50,0,0,0x49,0x14,0xd4,0x14}};
+    CHECK(!mixed::gapQFromNeighbours(rayRaw,rayBefore,rayAfter,3539,2,fixed));
+    CHECK(mixed::gapQWithIntactCrc(rayRaw,rayRaw,rayBefore,rayAfter,3539,2,fixed));
+    CHECK(mixed::position(fixed.data(),3539,2,0,true));
+    auto rayReread=rayRaw;
+    rayReread[0]=0x41;
+    CHECK(mixed::gapQWithIntactCrc(rayRaw,rayReread,rayBefore,rayAfter,3539,2,fixed));
+    rayReread[11]^=1;
+    CHECK(!mixed::gapQWithIntactCrc(rayRaw,rayReread,rayBefore,rayAfter,3539,2,fixed));
+    rayReread=rayRaw;
+    rayReread[0]=0x48;
+    CHECK(!mixed::gapQWithIntactCrc(rayRaw,rayReread,rayBefore,rayAfter,3539,2,fixed));
+    CHECK(!mixed::gapQWithIntactCrc(rayRaw,rayRaw,rayBefore,rayAfter,3539,3,fixed));
 }
 void pceCompatibilityTests() {
     const std::vector<mixed::Track> tracks{{0,0},{12,1,3,1},{24,0,0,2}};
@@ -376,7 +442,8 @@ void tests() {
         std::vector<mixed::Track> tracks{{0,0},{12,1,4}};
         CHECK(!mixed::acquire(tracks,16,true,drive,false) && drive.filledLba==-1);
     }
-    catalogGapTests();
+        catalogGapTests();
+        shiftedBoundaryRetryTests();
     pceCompatibilityTests();
     using mixed::Track;
     std::vector<Track> initial{{0,0},{12,-1}}, tracks = initial;

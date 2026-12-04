@@ -130,13 +130,16 @@ inline std::array<unsigned char,12> unpackQ(const unsigned char* pw) {
         q[i/8] |= ((pw[i]>>6)&1) << (7-i%8);
     return q;
 }
-inline bool validQcrc(const unsigned char* q) {
+inline unsigned qCrc(const unsigned char* q) {
     unsigned crc = 0;
     for (int i=0; i<10; ++i) {
         crc ^= unsigned(q[i]) << 8;
         for (int bit=0; bit<8; ++bit) crc = (crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0);
     }
-    return ((~crc)&0xffff) == unsigned(q[10]*256 + q[11]);
+    return (~crc)&0xffff;
+}
+inline bool validQcrc(const unsigned char* q) {
+    return qCrc(q) == unsigned(q[10]*256 + q[11]);
 }
 inline bool validPosition(const unsigned char* q, int lba) {
     return (q[0]&15) == 1 && address(q+7,lba) && validQcrc(q);
@@ -241,26 +244,58 @@ bool mergeAddressedWindow(std::vector<QFrame>& evidence,int start,const Frames& 
     }
     return true;
 }
-// Only repair evidence about an interior gap position. Keep the recorded
-// CRC, and require the two measured position neighbours to predict all ten
-// payload bytes to within exactly one bit of the raw subchannel.
-inline bool gapQFromNeighbours(const QFrame& raw,const QFrame& left,const QFrame& right,
-                                int at,int track,QFrame& repaired) {
+inline bool predictGapPosition(const QFrame& left,const QFrame& right,int at,int track,QFrame& q) {
     bool data=bool(left[0]&0x40);
-    if (validQcrc(raw.data()) || left[0]!=right[0] ||
+    if (left[0]!=right[0] ||
         !position(left.data(),at-1,track,0,data) || !position(right.data(),at+1,track,0,data) ||
         left[6]!=0 || right[6]!=0) return false;
     int last=relativeTime(right);
     if (last<0 || relativeTime(left)!=last+2) return false;
-    QFrame q=left;
+    q=left;
     int rel=last+1, absolute=at+150;
     q[3]=bcd(rel/4500); q[4]=bcd(rel/75%60); q[5]=bcd(rel%75);
     q[7]=bcd(absolute/4500); q[8]=bcd(absolute/75%60); q[9]=bcd(absolute%75);
-    q[10]=raw[10]; q[11]=raw[11];
+    const unsigned crc=qCrc(q.data());
+    q[10]=static_cast<unsigned char>(crc>>8);
+    q[11]=static_cast<unsigned char>(crc);
+    return true;
+}
+
+inline int qPayloadBitDifferences(const QFrame& expected,const QFrame& raw) {
     int differences=0;
     for (int i=0;i<10;++i)
-        for (unsigned bits=q[i]^raw[i];bits;bits&=bits-1) ++differences;
-    if (differences!=1 || !validQcrc(q.data())) return false;
+        for (unsigned bits=expected[i]^raw[i];bits;bits&=bits-1) ++differences;
+    return differences;
+}
+
+// Callers require the same raw frame twice. Accept one bad bit in the payload
+// with an intact CRC, or one bad CRC bit when the whole payload agrees.
+inline bool gapQFromNeighbours(const QFrame& raw,const QFrame& left,const QFrame& right,
+                                int at,int track,QFrame& repaired) {
+    QFrame q;
+    if (validQcrc(raw.data()) || !predictGapPosition(left,right,at,track,q)) return false;
+    const int differences=qPayloadBitDifferences(q,raw);
+    const unsigned crcDifference=unsigned((q[10]^raw[10])*256+(q[11]^raw[11]));
+    if (differences==0) {
+        if (!crcDifference || (crcDifference&(crcDifference-1))) return false;
+    } else if (differences!=1 || crcDifference) return false;
+    repaired=q;
+    return true;
+}
+
+// At a confirmed audio-to-data gap, two raw reads may differ in the payload.
+// Both original CRCs must verify the same position predicted by measured
+// neighbours. Never repair a CRC and a payload together.
+inline bool gapQWithIntactCrc(const QFrame& previous,const QFrame& raw,
+                              const QFrame& left,const QFrame& right,
+                              int at,int track,QFrame& repaired) {
+    QFrame q;
+    if (!predictGapPosition(left,right,at,track,q)) return false;
+    for (const auto* frame : {&previous,&raw}) {
+        if ((*frame)[10]!=q[10] || (*frame)[11]!=q[11]) return false;
+        const int differences=qPayloadBitDifferences(q,*frame);
+        if (differences<1 || differences>2) return false;
+    }
     repaired=q;
     return true;
 }
@@ -535,6 +570,10 @@ bool acquire(std::vector<Track>& tracks, int leadout, bool hasReference, IO& io,
                         io.streamGap(t.start,lba,end,i+1)) gap=end-lba;
                     else if (!confirmedAudioTail)
                         gap = verifiedGap(query, lba, i+1, t, *next, tryAudioPregap ? &confirmedAudioTail : nullptr);
+                    if (!gap && audioToData && next->mode!=2 && !recoverAudioTail && lba>t.start) {
+                        const int nextEnd=i+2<int(tracks.size()) ? tracks[i+2].start : leadout;
+                        gap=io.retryAudioDataBoundary(t.start,lba,end,nextEnd,i+1);
+                    }
                 }
                 if (!gap && confirmedAudioTail && (preconfirmedAudio || io.audioPregapQError()) && !io.stopped()) {
                     if (preconfirmedAudio && !io.prepareAudioPregap(end))
@@ -558,8 +597,8 @@ bool acquire(std::vector<Track>& tracks, int leadout, bool hasReference, IO& io,
                     break;
                 }
                 if (!gap) return io.fail(i+1, lba, "sector read failed");
-                // verifiedGap requires every INDEX 00 frame to have the
-                // next track's control flag. A CD-DA reply cannot override it.
+                // Only drop sectors after the next track's INDEX 00 has been
+                // confirmed. A CD-DA reply alone cannot establish the boundary.
                 const int discard = lba - (end-gap);
                 if (discard && !io.trim(written-discard)) return io.fail(i+1,lba,"image truncate failed");
                 written -= discard;

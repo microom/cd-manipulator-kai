@@ -94,6 +94,7 @@ class MixedIO {
     int repositionMethod=-1;
     int verifiedGapDataStart=-1;
     int verifiedGapDataInside=-1;
+    int checkedGapHead=-1;
     int audioPregapFills=0;
 
     void showStatus(KaiText status,int lba=-1) {
@@ -296,7 +297,41 @@ public:
     mixed::AudioGap findAddressedAudioGap(int first,int end,int nextEnd,int track) {
         const int evidenceStart=(std::max)(first,end-300);
         const int last=(std::min)(nextEnd-1,end+3);
-        const std::array<std::pair<int,int>,4> probes{{{290,2},{243,1},{267,2},{257,1}}};
+        const std::array<std::pair<int,int>,7> probes{{
+            {290,2},{243,1},{267,2},{257,1},{300,1},{288,1},{275,1}
+        }};
+        auto gap=scanAddressedAudioGap(evidenceStart,end,last,track,probes);
+        if (gap.frames) {
+            verifiedGapDataStart=end;
+            verifiedGapDataInside=(std::min)(end+75,nextEnd-1);
+        }
+        return gap;
+    }
+    int retryAudioDataBoundary(int first,int failed,int end,int nextEnd,int track) {
+        const std::array<std::pair<int,int>,5> probes{{
+            {430,1},{374,1},{296,1},{275,1},{251,1}
+        }};
+        const int evidenceStart=(std::max)(first,end-probes.front().first);
+        if (stopped() || failed<=evidenceStart) return 0;
+        showStatus(KaiText::ReadRetrySector,failed);
+        CString line;
+        line.Format("Track %02d: retrying SubQ with shifted windows after a read failure at LBA %d.",track+1,failed);
+        worker.m_LogWnd->AddMessage(LOG_INFO,line);
+        const auto gap=scanAddressedAudioGap(evidenceStart,end,(std::min)(nextEnd-1,end+3),track,probes,failed);
+        if (!gap.frames || stopped()) return 0;
+
+        // Reuse the verified first sector when the next track starts.
+        SRB_ExecSCSICmd cmd;
+        if (!readMode1Recovery(end,batch.front(),cmd) || !mixed::dataHeader(batch.front(),end) ||
+            batch.front()[15]!=1 || stopped()) return 0;
+        checkedGapHead=end;
+        line.Format("Track %02d: shifted SubQ recovery verified MODE1 INDEX 01 at LBA %d.",track+1,end);
+        worker.m_LogWnd->AddMessage(LOG_INFO,line);
+        return gap.frames;
+    }
+    template<class Probes>
+    mixed::AudioGap scanAddressedAudioGap(int evidenceStart,int end,int last,int track,const Probes& probes,
+                                        int failed=-1) {
         mixed::AudioGap gap;
         auto confirmed = [&](const std::vector<mixed::QFrame>& evidence,int repaired) {
             for (int i=1;i+1<int(evidence.size());++i) {
@@ -306,9 +341,8 @@ public:
                     continue;
                 const std::vector<mixed::QFrame> gapFrames(evidence.begin()+i-1,evidence.end());
                 if (!mixed::streamConfirmsGap(gapFrames,lba,track,&gap.firstData)) return false;
+                if (failed>=0 && failed<gap.firstData) return false;
                 gap.frames=end-lba;
-                verifiedGapDataStart=end;
-                verifiedGapDataInside=(std::min)(end+75,nextEnd-1);
                 CString line;
                 line.Format("Track %02d: absolute SubQ verified INDEX 00 LBA [%d,%d), data starts in the gap at LBA %d (%d Q repairs).",
                             track+1,lba,end,gap.firstData,repaired);
@@ -317,7 +351,7 @@ public:
             }
             return false;
         };
-        scanGapEvidence(evidenceStart,end,last,track+1,probes,confirmed);
+        scanGapEvidence(evidenceStart,end,last,track+1,probes,confirmed,true);
         return gap;
     }
     bool findAudioPregapRemainder(int first,int end,int track) {
@@ -340,7 +374,8 @@ public:
         return !stopped() && command(audioStart,1,0x10,0,head.data(),DWORD(head.size()),cmd,1,6);
     }
     template<class Probes,class Confirm>
-    bool scanGapEvidence(int evidenceStart,int end,int last,int track,const Probes& probes,Confirm&& confirmed) {
+    bool scanGapEvidence(int evidenceStart,int end,int last,int track,const Probes& probes,Confirm&& confirmed,
+                         bool verifyTwoPayloadBits=false) {
         std::vector<mixed::QFrame> evidence(end-evidenceStart+1);
         std::vector<mixed::QFrame> priorRaw(evidence.size());
         int repaired=0;
@@ -369,9 +404,11 @@ public:
                     if (evidence[slot][0] || mixed::positionLba(frames[i-1])!=lba-1 ||
                         mixed::positionLba(frames[i+1])!=lba+1) continue;
                     const auto& raw=frames[i];
-                    if (raw==priorRaw[slot] &&
+                    if ((raw==priorRaw[slot] &&
                         (mixed::gapQFromNeighbours(raw,evidence[slot-1],evidence[slot+1],lba,track,evidence[slot]) ||
-                         mixed::gapCatalogueFromNeighbours(raw,evidence[slot-1],evidence[slot+1],lba,track,evidence[slot])))
+                         mixed::gapCatalogueFromNeighbours(raw,evidence[slot-1],evidence[slot+1],lba,track,evidence[slot]))) ||
+                        (verifyTwoPayloadBits &&
+                         mixed::gapQWithIntactCrc(priorRaw[slot],raw,frames[i-1],frames[i+1],lba,track,evidence[slot])))
                         ++repaired;
                     else priorRaw[slot]=raw;
                 }
@@ -435,6 +472,12 @@ public:
         showStatus(KaiText::Count);
         preferred = -1;
         buffered=0;
+        if (first==checkedGapHead) {
+            checkedGapHead=-1;
+            firstBuffered=first;
+            buffered=1;
+            preferred=Mode1;
+        }
         batchFailed=false;
         qDetail.Empty();
         dlg.m_Message.Format("Track %02d  LBA %d .. %d",track,first,end-1);
